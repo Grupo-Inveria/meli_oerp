@@ -1,5 +1,54 @@
 # meli_oerp - Changelog
 
+## 19.0.26.641 — 9-dic-2026 · GC de notificaciones: query de candidatos lineal
+- **El autovacuum `_gc_meli_notifications` no terminaba en bases con muchas notificaciones** (un cliente, staging: 158.641 filas,
+  un mismo `resource` repetido 22.308 veces — internal jobs `meli_update_remote_stock #0/0`): el `NOT EXISTS` correlacionado por
+  resource hacía nested loop sobre el índice y visitaba todas las hermanas por cada fila (cuadrático) ⇒ backend cortado a los 66 s.
+- Ahora se arma UNA vez el conjunto de resources con trabajo vivo (RECEIVED/PROCESSING o FAILED orders_v2 reintentable) y se excluye
+  con anti-join por hash. Se quita `s.id <> n.id` (redundante: el candidato nunca es "vivo"); resource NULL sigue siendo candidato.
+- Medido en banco PG16 (158.641 filas, misma distribución): candidatos 58.031 ms → 101,9 ms (serial); lote de re-chequeo
+  FOR UPDATE 1.022 ms → 47 ms; método real (Odoo 17, 20 lotes) 10.000 borradas en 1,0 s. Mismo conjunto de ids que la query
+  anterior (49.127 = 49.127, EXCEPT 0/0) + test `meli_26641`. Sin índice nuevo, sin migración.
+
+## 19.0.26.639 — 9-dic-2026 · Odoo 20 get_param + ancla «Envío ML» + financiación
+- **Factura impresa: «Envío ML» ya no rompe el `-u` si falta `div#informations`** (un cliente): el template
+  `report_invoice_document_meli_shipping` se anclaba SÓLO en `div#informations`; un módulo de reporte propio que lo
+  reemplaza hacía morir la actualización con *ParseError … cannot be located in parent view*. Ancla con fallback
+  `//div[@id='informations'] | //div[hasclass('page')]/*[last()]` (Odoo toma el primer nodo en orden de documento:
+  informations si existe; si no, al pie de `div.page`). Medido: `(a | b)[1]` en libxml2 devuelve otro nodo ⇒ sin paréntesis.
+  Test `meli_26450` test_5 (vista que le saca el id al div); control con el XML anterior = el mismo ValidationError.
+
+## 19.0.26.632 — 8-dic-2026 · Estrategia B: una venta nueva no reescribe el contacto con OTRO documento
+- **Facturas que cambiaban de receptor** (un cliente AR): con `mercadolibre_billing_force_on_main` (Estrategia B, default) el
+  import mantenía UN contacto por comprador y en cada venta le escribía nombre + documento + condición IVA de esa facturación.
+  Si el comprador facturaba una vez a un CUIT (Factura A) y después a su DNI, la factura A ya emitida —con CAE al CUIT— pasaba
+  a mostrar el DNI. Ahora los datos fiscales van al principal **sólo si no tiene documento o es el mismo**
+  (`_meli_doc_key`: alfanumérico, mayúsculas); si difiere ⇒ **contacto fiscal Modo 3** (type=invoice por documento,
+  `meli_buyer_partner_id` = principal) y la venta factura a ése. Vale también para `skip_same_name`.
+- **Guarda:** principal SIN documento pero con facturas de cliente posteadas ⇒ tampoco se le escribe uno (Modo 3).
+  VATs genéricos (XAXX… MX) conservan el comportamiento previo. Regla pura: `_meli_fiscal_on_main_decision`.
+- Comprador que factura siempre al mismo documento: sin cambios (sigue en el principal, sin contacto extra).
+- Test `meli_26632` (11: regla pura, integración MLA con l10n_ar, genérico por `fix_locals`). Control `origin` sin el fix
+  falla el caso CUIT→DNI. En Odoo 20 core (sin `l10n_latam_base`) la parte AR se saltea: ese bloque no escribe el documento.
+
+## 19.0.26.630 — 8-dic-2026 · Release de flota 26.630: mapeo de transportistas en uso + instrumento sólo-envío
+- **Mapeo de transportistas: muestra el transportista que se usa** (un cliente): el mapeo indica el `delivery.carrier` que
+  efectivamente se aplica (el asignado manda y no se pisa; vacío con carrier homónimo de la compañía ⇒ se muestra ese; archivado
+  cae al nombre; otra compañía no cuenta; vacío sin carrier = pendiente). Test `meli_mapeo_en_uso` (5).
+- **Instrumento sólo-envío para reparar el Shipping Seller Cost** (un cliente, ex-26.628):
+  `mercadolibre.orders.meli_resync_seller_cost_only(dry_run=True, …)` baja SÓLO `/shipments/{id}` + `/costs` y escribe el
+  costo en orden ML, envío, venta y `purchase_price` de la línea de envío. **No re-sincroniza la orden** (orders_update_order
+  re-procesa cobros y re-crea los que el cliente canceló). Verificación post: ningún `account.payment` nuevo, estado/total/
+  facturas de la venta y estado de la orden iguales; si no, CORTE (se deshace y para el lote). Test `meli_26628_seller_cost_only` (9).
+- Test portable: el estado del pago cancelado se exige por versión (`cancel` en 16/17, `canceled` en 18+). Bancos 16–20: 14/14;
+  suite completa de los 5 módulos rel vs control sin regresiones (16 con `l10n_generic_coa`: los tests de cobro necesitan diario).
+
+## 19.0.26.627 — 8-dic-2026 · Diario de facturación: resolvedor único (base del diario por categoría de producto)
+- **Resolvedor único del diario de facturación** `sale.order._meli_invoice_journal_for(config, full=False)`: base = diario de la
+  cuenta/compañía (común, o Full con `full=True`). `orders_update_order` lo usa para asignar `sale.order.journal_id`.
+  meli_oerp_multiple 26.627 lo extiende con **reglas de diario por categoría de producto** por cuenta. Sin reglas = igual que antes.
+- Test `meli_26623_diario_categoria` (2).
+
 ## 19.0.26.626 — 8-dic-2026 · Release de flota 26.626
 - Sin cambios propios en este módulo: acompaña la versión 26.626 del suite (meli_oerp_accounting: el cobro del envío
   que ML cobra aparte se registra en ventas de un solo pago · no duplicar el cobro de ML si la factura ya está cobrada).

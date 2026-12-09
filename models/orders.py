@@ -104,6 +104,43 @@ def _meli_partner_vals_changed(record, vals):
     return out
 
 
+def _meli_doc_key(doc):
+    """26.632: documento fiscal comparable — sólo letras y dígitos, en mayúsculas.
+
+    '20-12345678-6', '20123456786' y ' 20123456786 ' son el mismo documento; un DNI y un CUIT
+    de la misma persona NO (son receptores distintos para ARCA). Vacío/None ⇒ ''.
+    """
+    return ''.join(c for c in str(doc or '') if c.isalnum()).upper()
+
+
+def _meli_fiscal_on_main_decision(main_doc, billing_doc, main_has_posted_invoices, generic_vats=()):
+    """26.632: ¿los datos fiscales de ESTA venta pueden escribirse en el contacto principal?
+
+    Estrategia B (mercadolibre_billing_force_on_main) y skip_same_name mantienen UN contacto por
+    comprador y le escriben nombre/documento/condición IVA de la facturación de cada venta. Si el
+    comprador factura a otro documento, reescribirlo hace que las facturas ya emitidas (con CAE)
+    pasen a mostrar un receptor distinto del que se informó a ARCA. Regla:
+      - documento de facturación genérico (XAXX… en MX)  ⇒ 'main' (comportamiento previo)
+      - principal con documento y es el MISMO          ⇒ 'main'
+      - principal con documento DISTINTO               ⇒ 'fiscal' (contacto fiscal Modo 3)
+      - principal SIN documento y sin facturas posteadas ⇒ 'main'
+      - principal SIN documento pero con facturas posteadas ⇒ 'fiscal' (guarda: esas facturas
+        salieron sin documento; escribirle uno cambiaría su receptor)
+    Devuelve ('main'|'fiscal', motivo).
+    """
+    _bill = _meli_doc_key(billing_doc)
+    _main = _meli_doc_key(main_doc)
+    if _bill and _bill in {_meli_doc_key(g) for g in (generic_vats or ())}:
+        return 'main', 'documento generico'
+    if _main:
+        if _main == _bill:
+            return 'main', 'mismo documento'
+        return 'fiscal', 'documento distinto (%s != %s)' % (_main, _bill)
+    if main_has_posted_invoices:
+        return 'fiscal', 'principal sin documento con facturas posteadas'
+    return 'main', 'principal sin documento'
+
+
 # ----------------------------------------------------------------------------------------------
 # MLM (Mexico): regimen fiscal y uso de CFDI que ML informa en billing-info -> l10n_mx_edi.
 # v2 (/orders/billing-info/MLM/<id>): taxes.taxpayer_type.id ('601') y taxes.cfdi.id ('G01').
@@ -543,6 +580,20 @@ class sale_order_line(models.Model):
 
 class sale_order(models.Model):
     _inherit = "sale.order"
+
+    def _meli_invoice_journal_for(self, config=None, full=False):
+        """26.623: resolvedor UNICO del diario de facturacion de una venta ML.
+        Base = diario de la cuenta/compania (comportamiento historico): comun, o Full si full=True
+        (vacio si la config no tiene diario Full; el que llama decide el fallback).
+        meli_oerp_multiple lo extiende con reglas por categoria de producto."""
+        Journal = self.env['account.journal'] if 'account.journal' in self.env else None
+        empty = Journal.browse() if Journal is not None else False
+        if not config:
+            return empty
+        fname = 'mercadolibre_invoice_journal_id_full' if full else 'mercadolibre_invoice_journal_id'
+        if fname not in config._fields:
+            return empty
+        return config[fname] or empty
 
     meli_order_id =  fields.Char(string='Meli Order Id',index=True)
     meli_orders = fields.Many2many('mercadolibre.orders',string="ML Orders")
@@ -5535,6 +5586,25 @@ class mercadolibre_orders(models.Model):
 
         return order_item_impuesto_interno
 
+    def _meli_partner_has_posted_invoices(self, partner):
+        """26.632: ¿el contacto (o su entidad comercial) tiene facturas/NC de cliente posteadas?
+
+        Una factura posteada ya es un comprobante emitido (en AR, con CAE): su receptor no puede
+        cambiar porque una venta nueva reescriba el contacto. Ante error, True (lo seguro es no
+        reescribir). Con with_user(1), como las búsquedas de partner de este import.
+        """
+        if not partner or 'account.move' not in self.env:
+            return False
+        try:
+            return bool(self.env['account.move'].with_user(1).search([
+                ('commercial_partner_id', '=', (partner.commercial_partner_id or partner).id),
+                ('move_type', 'in', ('out_invoice', 'out_refund')),
+                ('state', '=', 'posted'),
+            ], limit=1))
+        except Exception as e:
+            _logger.warning("BILLING_ON_MAIN: no se pudo medir facturas del contacto id:%s: %s", partner.id, e)
+            return True
+
     def _meli_ar_default_consumidor_final(self, partner, company=None):
         """#153: comprador AR sin documento en billing_info ⇒ Consumidor Final + 'Sigd'.
 
@@ -6636,7 +6706,22 @@ class mercadolibre_orders(models.Model):
                         return _re.sub(r'\s+', ' ', s)
                     _buyer_norm = _norm(partner_id.name)
                     _billing_norm = _norm(billing_full_name)
-                    if _billing_norm and (_force_on_main or (_buyer_norm and _buyer_norm == _billing_norm)):
+                    _fiscal_on_main = bool(_billing_norm and (_force_on_main or (_buyer_norm and _buyer_norm == _billing_norm)))
+                    if _fiscal_on_main:
+                        # 26.632: sólo si el principal no tiene documento (y no facturó) o es el
+                        # MISMO. Si no, Modo 3: contacto fiscal propio, y el principal no se reescribe
+                        # (sus facturas emitidas siguen mostrando el receptor que recibió ARCA).
+                        _main_doc = partner_id.vat
+                        _target, _why = _meli_fiscal_on_main_decision(
+                            _main_doc, billing_child_fields.get('vat'),
+                            (not _meli_doc_key(_main_doc)) and self._meli_partner_has_posted_invoices(partner_id),
+                            _generic_vats)
+                        if _target != 'main':
+                            _fiscal_on_main = False
+                            _logger.info(
+                                "BILLING_ON_MAIN: principal id:%s NO se reescribe (%s) — contacto fiscal Modo 3.",
+                                partner_id.id, _why)
+                    if _fiscal_on_main:
                         _logger.info(
                             "BILLING_DEDUP: nombre buyer '%s' == billing '%s' — "
                             "datos fiscales al contacto principal, sin crear hijo.",
@@ -8282,11 +8367,12 @@ class mercadolibre_orders(models.Model):
                 MeliRollback( self )
 
                 #_logger.info(orders_update_order journal_id: "+str(order.name))
-                if order.sale_order and "mercadolibre_invoice_journal_id" in config._fields and config.mercadolibre_invoice_journal_id:
-                    #_logger.info(order.sale_order > config.mercadolibre_invoice_journal_id: "+str(config.mercadolibre_invoice_journal_id))
+                # 26.623: resolvedor unico (meli_oerp_multiple agrega reglas por categoria)
+                _so_journal = order.sale_order and order.sale_order._meli_invoice_journal_for(config=config)
+                if order.sale_order and _so_journal:
                     if "journal_id" in order.sale_order._fields:
                         #_logger.info(order.sale_order.journal_id: "+str(order.sale_order.journal_id))
-                        order.sale_order.journal_id = config.mercadolibre_invoice_journal_id
+                        order.sale_order.journal_id = _so_journal
                         #_logger.info(orders_update_order order.journal_id: "+str(order.sale_order.journal_id))
                 if order.sale_order:
                     if (config.mercadolibre_order_confirmation!="manual"):
