@@ -1,5 +1,45 @@
 # meli_oerp - Changelog
 
+## 19.0.26.662 — 18-dic-2026 · Índices en mercadolibre.orders y menos lecturas del reintento sin items
+- **Índices:** `mercadolibre.orders.sale_order` y `.shipping_id` pasan a `index='btree_not_null'`. Las búsquedas por venta
+  (`_meli_sale_ml_orders`, en cada cancelación/confirmación) y por envío + compañía (costo de envío del vendedor) leían la
+  tabla entera en cada llamada. `shipping_id` es casi único: el índice simple alcanza, no hace falta uno compuesto con
+  `company_id`. El `-u` crea los dos índices (CREATE INDEX normal; en tablas de decenas de miles de filas, segundos).
+- **Reintento de órdenes sin items:** la búsqueda no es indexable (NOT EXISTS sobre los items) y recorre las órdenes de la
+  cuenta. Si da vacía, el cron no la repite para esa cuenta/compañía durante 30 min (por proceso; sólo con `commit=True`,
+  el camino del cron). Con resultados se busca siempre.
+- Sin cambios de vistas ni de datos XML. Tests `meli_p26662` (en meli_oerp_multiple).
+
+## 19.0.26.661 — 17-dic-2026 · Importación sin reproceso, guarda de confirm_ml, auditoría de devoluciones, menos ruido
+- **Cron de pedidos sin reproceso:** `mercadolibre.orders.meli_last_updated` (nuevo, Datetime) guarda el `last_updated` de ML.
+  `orders_query_iterate` (paso «consulta» del cron de pedidos, `date_desc` + `mercadolibre_cron_orders_limit`) saltea las
+  órdenes que ya existen CON venta y que ML no cambió (`_meli_order_json_unchanged`); antes re-escribía las N más nuevas en
+  cada corrida (líneas, facturación, confirm_ml, /sla). Sin dato guardado, sin venta o sin registro ⇒ se procesa como
+  siempre; contexto `meli_force_reprocess=True` fuerza. Con límite explícito ahora **pagina con offset** mientras la página
+  entera sea nueva/cambiada, hasta `_MELI_QUERY_MAX_PAGES = 5`; el aviso de «ventana TRUNCADA» pasa a INFO.
+- **confirm_ml sin transacción envenenada:** los 3 llamadores usan `sale.order._meli_confirm_ml_guarded`. No es un
+  savepoint alrededor a propósito (confirm_ml de accounting hace `cr.commit()` tras postear una factura electrónica y eso
+  destruye los savepoints). Si confirm_ml levanta Serialization/Deadlock/InFailedSqlTransaction se deja constancia y se
+  propaga (el llamador hace rollback y reintenta la orden completa en transacción nueva); si VUELVE con la transacción
+  abortada (error de base tragado adentro) levanta `MeliConfirmAborted` (subclase de SerializationFailure) en vez de seguir
+  escribiendo: eso era la cascada de «current transaction is aborted» (chatter, cancelación, sello).
+- **Devoluciones faltantes:** `sale.order.meli_audit_missing_returns(days, limit, repair=False)` (para odoo shell) lista
+  ventas ML canceladas con salida hecha sin devolución, con el mismo criterio que la cancelación, separando FULL / modo
+  `none` / salteadas por motivo; `repair=True` corre el paso de mercadería de la cancelación en savepoint por venta.
+- **Ruido:** «Warning adding sale.order. Normally a pack order.» a DEBUG (flujo normal de los packs). El 403 de
+  `GET /shipments/<id>/sla` se recuerda 24 h por envío (por proceso) y no se vuelve a pedir en cada corrida.
+- Sin cambios de vistas ni de datos XML. Tests `meli_p26661` (en meli_oerp_multiple).
+
+## 19.0.26.660 — 17-dic-2026 · Re-sync de estados por partes: corte por tiempo entre pedidos
+- `mercadolibre.orders.orders_resync_status` acepta por **contexto** (no por firma: un override con la firma vieja sigue
+  andando) `meli_cron_deadline` (`time.monotonic()` límite) y `meli_resync_pass_start` (inicio de la pasada de la cuenta).
+  Con deadline se mira **antes de cada pedido**; al vencer corta, no arranca el re-decidir de «esperando retorno» (va a la
+  red), sella lo revisado y devuelve `cut=True`. Lo no revisado queda al frente de la rotación (`meli_status_checked_at`).
+- Con `meli_resync_pass_start` excluye los pedidos ya revisados en esa pasada y los descuenta del límite: una pasada cortada
+  en varias vueltas revisa lo mismo que una entera. `limit` agotado ⇒ recordset vacío (no `search(limit=0)` = sin límite).
+- **Sin esas claves el barrido es idéntico al anterior.** Lo usa el dispatcher multi-cuenta de meli_oerp_multiple 26.660.
+  Tests `meli_p660` (en meli_oerp_multiple).
+
 ## 19.0.26.654 — 12-dic-2026 · Con GTIN no se manda «Motivo de GTIN vacío» (EMPTY_GTIN_REASON)
 - Con el fallback de 26.653 una variante puede tener GTIN (código padre / componente del kit) y a la vez la línea de atributo
   «Motivo de GTIN vacío» cargada como rodeo: el camino clásico mandaba los dos y ML puede rechazar el par.
