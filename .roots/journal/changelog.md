@@ -1,5 +1,53 @@
 # meli_oerp - Changelog
 
+## 19.0.26.666 — 19-dic-2026 · Venta cancelada: el stock se publica sólo en las cuentas con «Publicar Stock» prendido (pedido de un cliente)
+- **Hueco que dejaba 26.664:** la guarda mira la cuenta **de la venta**, pero publicar el stock de un producto
+  (`product.product_post_stock()` sin config, en meli_oerp_multiple) recorre **todas** sus vinculaciones, una por cuenta.
+  Con varias cuentas y la publicación de stock apagada en algunas (el stock lo maneja otro sistema), una cancelación en
+  una cuenta prendida escribía stock también en las publicaciones de las cuentas apagadas.
+- **Fix:** `meli_stock_post_now` publica cada producto por `_meli_cancel_post_product`: si el producto tiene
+  `mercadolibre_bindings`, se filtran por `_meli_binding_post_stock_on` (`connection_account.configuration` ›
+  compañía de la cuenta, campo `mercadolibre_cron_post_update_stock`; sin cuenta o sin campo ⇒ se publica, como antes).
+  - todas prendidas (o meli_oerp sin multiple) ⇒ `product.product_post_stock()`, **mismo camino de siempre**;
+  - ninguna ⇒ no publica (el producto no cuenta como publicado);
+  - mixto ⇒ `product_post_stock()` sólo sobre las vinculaciones prendidas.
+  - Log info `meli_cancel_stock: se omite republicar stock en ML de <producto> en N vinculación(es) de cuenta(s) con
+    «Publicar Stock» apagado (<cuentas>); se publica en M`.
+- Tests `meli_26666_cancel_stock_por_cuenta` (6): todas prendidas ⇒ camino de siempre; todas apagadas ⇒ 0; mixto ⇒ sólo
+  la prendida; sin cuenta/campo ⇒ sin cambio; por `meli_stock_post_now`: flag False ⇒ 0 llamadas a `product_post_stock`,
+  True ⇒ 1.
+- Port 1:1 en 16.0–20.0 (archivo idéntico en las 5 series). Sin migración ni cambio de datos.
+
+## 19.0.26.665 — 19-dic-2026 · Contactos genéricos de la config: sin write redundante de meli_update_forbidden (bug de flota)
+- **Bug** (reportado por el dev de un cliente): al importar cada pedido, `shipment.py` y `orders.py` asignaban
+  `meli_update_forbidden = True` a los contactos genéricos de la config (`mercadolibre_contact_partner`,
+  `_invoice_partner`, `_shipping_partner`) **aunque ya valiera True**. El ORM escribe igual (`write_date`/`write_uid`), así
+  que dos importaciones concurrentes se disputaban la misma fila de `res.partner` ⇒ `could not serialize access`.
+- **Fix:** se asigna sólo si todavía no está marcado (`if p and not p.meli_update_forbidden`). Sin cambio funcional: el
+  contacto queda marcado igual la primera vez. En esta serie: `models/shipment.py:1983/1988/1993`, `models/orders.py:7222/7227/7232`.
+- Sin migración ni cambio de datos.
+
+## 19.0.26.664 — 18-dic-2026 · La venta cancelada ya no escribe stock en ML si no corresponde (bug de flota)
+- **Bug:** al importar (o actualizar) una orden que en ML está cancelada, la venta se cancela en Odoo y
+  `_meli_cancel_stock_followup` (26.412) publicaba después del commit el stock de Odoo de sus productos
+  (`meli_stock_post_after_commit` → `product_post_stock`), en `republish` y también en `hold` (publicaba 0), **sin mirar
+  «Publicar Stock» ni si la base está neutralizada**. Un cliente con la publicación de stock apagada recibía escrituras
+  de stock en ML con cada cancelada importada, y un staging conectado a la cuenta real le pisaba el stock real.
+- **Fix:** `sale.order._meli_cancel_stock_post_skip_reason(config)` decide antes de encolar la publicación:
+  - base neutralizada ⇒ **nunca** (en 18.0 también con el opt-in 26.663 del token, que en esta serie todavía no está);
+  - «Publicar Stock» (`mercadolibre_cron_post_update_stock`) apagado ⇒ no. Manda la primera fuente que tiene el campo:
+    config del flujo (la de la cuenta con meli_oerp_multiple) › su compañía › la de la venta › la del entorno. Es la
+    misma llave que respeta el push de stock por cron; **no** es `publish_stock` («Publicar Stock Avanzado», el modo
+    por ubicaciones), que apagado sólo significa «calcular sin ubicaciones».
+  - Log `meli_cancel_stock: se omite republicar stock en ML de la venta <id> (<SO>): <motivo>`.
+  - Segunda guarda en `meli_stock_post_now`: en base neutralizada no publica nada (cualquier llamador).
+  - Con `hold` la retención local (`meli_stock_hold`) se marca igual: es dato de Odoo, sin red.
+- Tests `meli_26664_cancel_stock_gate` (8): «Publicar Stock» apagado ⇒ 0 llamadas (republish y hold); la config de la
+  cuenta manda sobre la compañía; neutralizada ⇒ 0 aun con el opt-in del token, y 0 en `meli_stock_post_now`; prendido +
+  base normal ⇒ comportamiento de siempre. `test_26412` fija la precondición (Publicar Stock prendido, base normal).
+- Port 1:1 de 18.0 (el archivo era idéntico en las 5 series). Esta serie pasa de 26.662 a 26.664: el 26.663 (opt-in del
+  token en base neutralizada) por ahora sólo está en 18.0.
+
 ## 19.0.26.662 — 18-dic-2026 · Índices en mercadolibre.orders y menos lecturas del reintento sin items
 - **Índices:** `mercadolibre.orders.sale_order` y `.shipping_id` pasan a `index='btree_not_null'`. Las búsquedas por venta
   (`_meli_sale_ml_orders`, en cada cancelación/confirmación) y por envío + compañía (costo de envío del vendedor) leían la

@@ -21,6 +21,18 @@ Reglas que este archivo respeta:
     cron (`sale.order._meli_cancel_stock_enqueue`, lo implementa meli_oerp_multiple).
   - Sólo actúa en la TRANSICIÓN a cancelada (lo llama quien canceló, si quedó en 'cancel').
   - Ventas de más de MELI_CANCEL_HOLD_MAX_AGE_DAYS días no retienen (re-importes masivos).
+  - 26.664 (bug de flota): NO se publica nada en ML si «Publicar Stock»
+    (`mercadolibre_cron_post_update_stock`, de la config de la cuenta o de la compañía) está
+    apagado, ni NUNCA en una base neutralizada (copia de prueba). El opt-in 26.663
+    («Permitir renovar el token en base de prueba») vale SÓLO para el token, no para escribir
+    stock. Antes cada venta cancelada importada escribía stock en ML aunque el cliente tuviera
+    la publicación de stock apagada, y un staging conectado a la cuenta real pisaba el stock real.
+    Con «hold» la retención local se marca igual (es dato de Odoo, sin red).
+  - 26.666 (pedido de un cliente con varias cuentas): la guarda de 26.664 mira la cuenta DE LA
+    VENTA, pero publicar el stock de un producto recorre TODAS sus vinculaciones (con
+    meli_oerp_multiple, una por cuenta). Ahora cada vinculación se publica sólo si SU cuenta tiene
+    «Publicar Stock» prendido: una cancelación en una cuenta ya no escribe stock en las publicaciones
+    de las cuentas donde el stock lo maneja otro sistema. Todas prendidas ⇒ mismo camino de siempre.
 """
 import logging
 from datetime import timedelta
@@ -48,6 +60,58 @@ def _cr_on(cr, event, func):
     return False
 
 
+def _meli_neutralized(env):
+    """26.664: True si la base está neutralizada. Ante la duda (no se pudo leer) también True:
+    esta guarda protege el stock real de ML, así que falla cerrada."""
+    try:
+        return bool(env['meli.util']._meli_is_neutralized())
+    except Exception as e:
+        _logger.warning("meli_cancel_stock: no se pudo saber si la base está neutralizada (%s): "
+                        "se trata como neutralizada", e)
+        return True
+
+
+MELI_CANCEL_STOCK_PUBLISH_FIELD = 'mercadolibre_cron_post_update_stock'
+
+
+def _meli_binding_post_stock_on(binding):
+    """26.666: ¿la cuenta de esta vinculación tiene «Publicar Stock» prendido? Manda la config de
+    la cuenta; si no tiene el campo, la compañía de la cuenta. Sin cuenta o sin campo ⇒ True
+    (comportamiento de siempre: esta guarda sólo APAGA lo que el cliente apagó)."""
+    account = 'connection_account' in binding._fields and binding.connection_account
+    if not account:
+        return True
+    field = MELI_CANCEL_STOCK_PUBLISH_FIELD
+    for src in (account.configuration if 'configuration' in account._fields else False,
+                account.company_id if 'company_id' in account._fields else False):
+        if src and field in src._fields:
+            return bool(src[field])
+    return True
+
+
+def _meli_cancel_post_product(product):
+    """26.666: publica el stock de product SÓLO en las vinculaciones cuya cuenta lo permite.
+    Devuelve True si publicó algo. Sin vinculaciones por cuenta (meli_oerp solo) o con todas las
+    cuentas prendidas ⇒ product.product_post_stock(), como siempre."""
+    bindings = 'mercadolibre_bindings' in product._fields and product.mercadolibre_bindings
+    if not bindings:
+        product.product_post_stock()
+        return True
+    on = bindings.filtered(_meli_binding_post_stock_on)
+    off = bindings - on
+    if not off:
+        product.product_post_stock()
+        return True
+    _logger.info("meli_cancel_stock: se omite republicar stock en ML de %s en %s vinculación(es) de "
+                 "cuenta(s) con «Publicar Stock» apagado (%s); se publica en %s",
+                 product.display_name, len(off),
+                 ", ".join(sorted(set(off.mapped('connection_account.name')))), len(on))
+    if not on:
+        return False
+    on.product_post_stock()
+    return True
+
+
 def meli_stock_post_now(registry, uid, context, product_ids, limit=MELI_CANCEL_STOCK_POST_MAX):
     """Publica el stock de product_ids con un cursor PROPIO (ya fuera de la transacción de la orden).
     Cada producto en su savepoint: uno que falla no voltea a los demás. Devuelve los ids publicados."""
@@ -55,6 +119,11 @@ def meli_stock_post_now(registry, uid, context, product_ids, limit=MELI_CANCEL_S
     done = []
     with registry.cursor() as cr:
         env = api.Environment(cr, uid, dict(context or {}, meli_cancel_stock_post=True))
+        # 26.664: segunda guarda, para cualquier llamador: en base neutralizada no sale nada a ML.
+        if _meli_neutralized(env):
+            _logger.info("meli_cancel_stock: se omite republicar stock en ML de %s producto(s): "
+                         "base neutralizada", len(product_ids))
+            return done
         products = env['product.product'].browse(list(product_ids)).exists()
         for product in products:
             if len(done) >= limit:
@@ -63,7 +132,9 @@ def meli_stock_post_now(registry, uid, context, product_ids, limit=MELI_CANCEL_S
                 break
             try:
                 with cr.savepoint():
-                    product.product_post_stock()
+                    posted = _meli_cancel_post_product(product)
+                if not posted:
+                    continue
                 done.append(product.id)
                 _logger.info("meli_cancel_stock: stock publicado tras cancelación ML: %s (retenido=%s)",
                              product.display_name, product.meli_stock_hold)
@@ -145,6 +216,27 @@ class SaleOrderMeliCancelStock(models.Model):
         """Gancho: dejar los productos primeros en la cola del cron de stock (meli_oerp_multiple)."""
         return True
 
+    def _meli_cancel_stock_post_skip_reason(self, config=None):
+        """26.664: por qué NO publicar en ML el stock de esta venta cancelada, o False si se publica.
+
+        - Base neutralizada ⇒ nunca (aunque la cuenta tenga el opt-in 26.663 del token).
+        - «Publicar Stock» apagado ⇒ no. Manda la PRIMERA fuente que TIENE el campo: la config
+          que recibió el flujo (la de la cuenta, con meli_oerp_multiple), su compañía, la de la
+          venta, la del entorno. Es la misma llave que respeta el push de stock por cron; NO es
+          `publish_stock` («Publicar Stock Avanzado», el modo por ubicaciones)."""
+        if _meli_neutralized(self.env):
+            return ("base neutralizada (copia de prueba: nunca escribe stock en ML; el permiso de "
+                    "renovar el token no habilita escrituras)")
+        field = MELI_CANCEL_STOCK_PUBLISH_FIELD
+        sources = [config, config and 'company_id' in config._fields and config.company_id,
+                   self[:1].company_id, self.env.company]
+        for src in sources:
+            if src and field in src._fields:
+                if not src[field]:
+                    return "«Publicar Stock» apagado en la configuración %s" % (src.display_name or '')
+                return False
+        return False
+
     def _meli_cancel_stock_followup(self, config=None):
         """Llamar DESPUÉS de cancelar una venta ML (sólo si quedó en 'cancel'). Sin red acá adentro."""
         for order in self:
@@ -164,6 +256,11 @@ class SaleOrderMeliCancelStock(models.Model):
                                                 "'Habilitar stock en ML' en el producto."
                                                 % ", ".join(products.mapped('display_name')))
                     order._meli_cancel_stock_enqueue(products)
+                skip = order._meli_cancel_stock_post_skip_reason(config=config)
+                if skip:
+                    _logger.info("meli_cancel_stock: se omite republicar stock en ML de la venta %s (%s): %s",
+                                 order.meli_order_id, order.name, skip)
+                    continue
                 meli_stock_post_after_commit(order.env, products.ids)
             except Exception as e:
                 _logger.error("meli_cancel_stock: followup de %s falló: %s", order.name, e, exc_info=True)
