@@ -1,5 +1,55 @@
 # meli_oerp - Changelog
 
+## 19.0.26.672 — 22-dic-2026 · Cancelación de ML: el cartel lee el estado real de la devolución, sigue con la venta cancelada y frena lo que no salió
+- **Bug:** el cartel «Cancelada en MercadoLibre — pendiente en Odoo» decidía «devolución ya creada» mirando
+  `origin_returned_move_id` **sobre la salida** (siempre vacío: el vínculo vive en la entrada) ⇒ pedía «Crear devolución»
+  aunque existiera. Ahora `_meli_cancel_return_report` lee `returned_move_ids` de cada salida hecha y da el paso concreto:
+  falta (crear por el saldo) · existe sin validar (completarla: validar sólo lo recibido) · parcial (saldo) · hecha (✓) ·
+  anulada (verificar; no se regenera). Con link al documento. Facturas: falta NC por el importe que resta (`_meli_cancel_invoice_report`).
+- **Seguimiento con la venta ya cancelada:** campo nuevo `sale.order.meli_cancel_followup` («ML: cancelación con pendientes»,
+  stored, index): ML cancelada y queda una salida hecha sin devolución resuelta o una factura publicada sin NC por el total
+  (no cuenta «venta cubierta por ML»). El cartel sigue visible mientras haya pendientes aunque la venta esté cancelada en Odoo.
+  Filtro «ML: cancelaciones con pendientes (incluye canceladas)» en Órdenes y Cotizaciones (las canceladas se ven en
+  Cotizaciones: la acción de Órdenes las excluye) + columna opcional (oculta).
+- **Frenar lo que no salió:** ML cancela y la factura publicada impide cancelar la venta (modo legacy) ⇒
+  `_meli_cancel_stop_open_pickings` cancela los albaranes NO hechos (salida y pick/pack previos) y libera sus reservas; no
+  toca lo hecho ni las devoluciones. Aviso único en la venta.
+- **La devolución sin validar sobrevive a la cancelación automática:** la cascada del core (`sale_stock._action_cancel`)
+  cancelaba también las devoluciones pendientes de la venta ⇒ con «Crear sin validar» la devolución moría en el mismo
+  segundo y el reingreso real no quedaba para registrar. `_meli_action_cancel` pasa `meli_keep_pending_returns` y
+  `stock.picking.action_cancel` las excluye (models/stock_picking_keep_returns.py). Cancelar a mano desde Odoo no cambia.
+  Ayuda de «Devolucion de mercaderia al cancelar pedido» actualizada (y su gemelo en meli_oerp_multiple).
+- Sin migración: el `-u` calcula `meli_cancel_followup` sobre todas las ventas (cortocircuito para las no canceladas en ML).
+- Tests `meli_26672` (7 en meli_oerp + 6 en meli_oerp_stock).
+
+## 19.0.26.671 — 21-dic-2026 · Opción «Usar el contacto fiscal como cliente del pedido» + referencia de entrega sin «0,0» (pedido de un cliente)
+- **Mejora:** con «Importar clientes» la venta quedaba a nombre del **perfil de Mercado Libre** y sólo la factura iba al
+  contacto fiscal (DNI/CUIT, Modo 3). Opción nueva `mercadolibre_order_partner_fiscal` (compañía; en multi-cuenta, la
+  configuración de la cuenta), **apagada por defecto**: el cliente de la venta pasa a ser el contacto fiscal. La entrega
+  (destinatario, hijo del perfil) y el depósito no cambian; la factura sigue yendo al contacto fiscal (A/B según su
+  condición de IVA); el perfil queda vinculado (`meli_buyer_partner_id`) y el nickname en la venta.
+- **Reglas** (pura `address_lock.order_customer_id`): pegajosa — una venta ya a nombre del fiscal no vuelve al perfil
+  (re-importación, opción apagada después); una venta existente pasa al fiscal sólo en presupuesto y sin facturas; no
+  actúa con «Contacto predeterminado» / «Contacto de facturación predeterminado» ni con la factura cambiada a mano (K03).
+  Sin entrega de ML: la del perfil (nunca la dirección fiscal). Hook en `orders.py` y en el camino de packs (`shipment.py`).
+- **Referencia de entrega:** ML completa `receiver_address.comment` con «0,0 Referencia: 0,0 Entre: …»; `street2` se
+  escribe sin los tramos de sólo ceros (`address_lock.clean_address_comment`; si no hay relleno, el texto queda intacto).
+- **Nombre repetido:** la entrega que se llama igual que el perfil de ML se muestra «Juan Pérez», no «Juan Pérez, Juan Pérez».
+- **Migración** `19.0.26.671/post-migrate.py`: recalcula el nombre completo de esas entregas y limpia el «0,0» de las
+  referencias ya guardadas (no toca direcciones editadas a mano; re-registra la huella K03).
+- Tests `meli_26671` (21): reglas puras, importación con/sin opción (Consumidor Final y Responsable Inscripto; y sin localización),
+  re-importación, venta confirmada, predeterminado, nombre de entrega, migración.
+
+## 19.0.26.670 — 21-dic-2026 · /meli_login ya no dice «CONECTADO» si Mercado Libre no entregó el token
+- **Bug:** el callback `/meli_login` mostraba «CONECTADO A MERCADOLIBRE» aunque `/oauth/token` respondiera error (p.ej.
+  app del DevCenter con PKCE activado: 400 «code_verifier is a required parameter») y además escribía en la compañía
+  el token de la instancia (el anterior, o vacío). La cuenta quedaba desconectada sin ningún aviso.
+- **Fix:** si la respuesta no trae `access_token`, no se toca la compañía y la página muestra el mensaje de ML
+  (escapado; sólo message/error/status/cause, nunca code ni tokens) con un enlace para reintentar. Helpers
+  `meli_login_access_token` / `meli_login_error_text` / `meli_login_error_html` en `models/meli_util.py`.
+- Test `meli_26670` (5): helpers + callback HttpCase con cliente ML simulado (sin token ⇒ error y tokens intactos;
+  con token ⇒ conecta como siempre). Sin migración. PKCE en sí: opción para el release de enero-2027.
+
 ## 19.0.26.666 — 19-dic-2026 · Venta cancelada: el stock se publica sólo en las cuentas con «Publicar Stock» prendido (pedido de un cliente)
 - **Hueco que dejaba 26.664:** la guarda mira la cuenta **de la venta**, pero publicar el stock de un producto
   (`product.product_post_stock()` sin config, en meli_oerp_multiple) recorre **todas** sus vinculaciones, una por cuenta.
