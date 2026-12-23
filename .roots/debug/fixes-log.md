@@ -2,6 +2,15 @@
 
 > Historial de correcciones implementadas.
 
+## 22 dic 2026 — 26.674: venta con nota de crédito en borrador, saldo perdido al anular una devolución y filtro distinto del cartel `[19.0]`
+**Causa:** (1) `', '.join(drafts.mapped('name'))` con `name` vacío (False en 18+, «/» en 16/17); (2) el estado `cancelled` se evaluaba antes
+que el saldo y no contaba como pendiente; (3) el indicador guardado no contaba la venta sin cancelar, el cartel sí; (4) `account.move` y
+`mercadolibre.shipment` leídos sin sudo desde un perfil de depósito.
+**Fix:** `_meli_cancel_return_report`, `_meli_cancel_is_pending`, `_meli_cancel_open_outs`, cartel con `compute_sudo`.
+**Prueba:** test_26674_cancel_pendientes (13). Un caso nuevo de cartel se prueba siempre leyendo el cartel, no sólo el indicador.
+
+---
+
 ## 26.641 (9-dic-2026) — GC de notificaciones: la query de candidatos no terminaba (cuadrática)
 - **Síntoma:** autovacuum `_gc_meli_notifications` cortado a los 66 s en la query de candidatos (2 ERROR + worker kill -9 esperándola).
 - **Causa:** `NOT EXISTS` correlacionado `s.resource = n.resource AND s.id <> n.id AND <vivo>` + `ORDER BY id LIMIT` ⇒ nested loop
@@ -2122,3 +2131,10 @@ Fix 5/5 en 16-19; control origin 26.333 en 18: 5 FAIL de 5. Suites /meli_oerp,/m
 - **Fix:** `models/meli_util.py:MeliApiNoSDK._parse_response` — todo dict de un status >= 400 sale con
   `error` (el `code` de ML o `http_<status>`) y `status`. El caso «body vacío» (4-ago) queda igual.
 - **Test:** `tests/test_put_rechazado_no_es_exito.py` (tag `meli_put_rechazado`).
+
+## 26.673 (22-dic-2026) — «Imprimir Guías» con más de 50 envíos o con uno no imprimible fallaba entero
+- **Causa:** `/meli/shipment_labels` mandaba todos los ids en una llamada (tope de ML: 50) e incluía FULL / sin habilitar ⇒ 400.
+- **Fix:** tandas de 50 unidas (`shipment_labels.combine_zpl`, `merge_pdf`) y `_meli_label_printable()` en el asistente.
+- **Deuda (previa, sin tocar):** `mercadolibre.shipment.company_id` es related NO guardado y la regla multi-compañía filtra por él:
+  con 300.000 envíos y `work_mem` de 4 MB la lista de Envíos SIN filtros pasa los 25 s (0,2 s con 64 MB). Salida: guardarlo,
+  con llenado por SQL.
