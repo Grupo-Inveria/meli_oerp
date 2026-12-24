@@ -2,6 +2,12 @@
 
 > Historial de correcciones implementadas.
 
+## 26.747 (24-dic-2026) — el 410 Gone de ML no apagaba el multiget
+- **Síntoma:** WARNING «multiget sin lista» y un pedido perdido por cada lote de 20 publicaciones.
+- **Causa:** `_meli_items_is_deprecated` sólo buscaba `ResourceDeprecated`; ML ahora responde 410 con HTML de nginx (str sin SDK, dict
+  con status 410 con SDK).
+- **Fix:** 410 (dict) o título/encabezado «410 Gone» (str) = deprecado. **Prueba:** test_26747_items_get_410, incluye el cliente real sin SDK.
+
 ## 22 dic 2026 — 26.674: venta con nota de crédito en borrador, saldo perdido al anular una devolución y filtro distinto del cartel `[19.0]`
 **Causa:** (1) `', '.join(drafts.mapped('name'))` con `name` vacío (False en 18+, «/» en 16/17); (2) el estado `cancelled` se evaluaba antes
 que el saldo y no contaba como pendiente; (3) el indicador guardado no contaba la venta sin cancelar, el cartel sí; (4) `account.move` y
@@ -431,7 +437,7 @@ vuelta al principio, corrida completa limpia cursor, rechazo por ítem = api_err
 ## 22 oct 2026 — pack_splitted devuelve si la gemela tiene salida propia [#624] (v19.0.26.288)
 #624 ROEN, medido: las gemelas de C tienen su PROPIA salida done (MLF/OUT/02339 cancelada + 02347 gemela; 02560 + 02561) ⇒ no devolver la de la cancelada deja doble salida. `_meli_cancel_by_reason` (REASON_PACK_SPLIT): salida propia done + gemela con salida done ⇒ ctx `meli_cancel_return_any_reason` + `meli_cancel_pack_split_return` (el legacy no corta en pack_splitted) y nota once `cancel-packsplit-twin-<id>`; si no ⇒ `_meli_cancel_pack_splitted_legacy` (nota + actividad). Tests `test_26278_cancel_por_motivo.py`: gemela con salida ⇒ devuelve (control origin 26.283 ROJO en 16-19), gemela sin salida / sin gemela ⇒ no devuelve (guardas). Fix 19/19 verde en 16-19.
 
-## 19 oct 2026 — #529 Kindon / #543 Petswagon: descuento del vendedor doble, IVA de todas las compañías, 401 (v19.0.26.249)
+## 19 oct 2026 — #529 / #543: descuento del vendedor doble, IVA de todas las compañías, 401 (v19.0.26.249)
 **Síntoma (529):** orden 2000019046887762 (precio ML 54.312,50 = lista 55.000 − oferta del vendedor 687,50; cupón 2.062,50 100 % ML;
 pagó 52.250) entraba en 51.560,44: 689,56 por debajo de lo cobrado.
 **Causa:** `amounts.seller` de `/orders/{id}/discounts` suma también los detalles `type: "discount"` (oferta de PRECIO, ya
@@ -444,7 +450,7 @@ detalles reales de `/discounts` (431 MX): `discount` 124 (siempre `funding_mode:
 **#543:** `_meli_price_converted`, `_meli_set_product_price` y `set_meli_price` sumaban `taxes_id` de todas las compañías ⇒
 helper `ml_sale_tax_rates(taxes, company)`. **`auto`:** grupo `account.group_show_line_subtotals_tax_excluded` sólo existe ≤16;
 se deja explícito (17+ ⇒ False) SIN cambiar el significado: atarlo a `account_price_include` (default tax_excluded) subía ×1,21
-lo publicado de todo cliente 17+ con `auto` (`price_list_apply_tax=True`). El +21 % de órdenes de Kindon ya lo resolvía 26.185.
+lo publicado de todo cliente 17+ con `auto` (`price_list_apply_tax=True`). El +21 % de órdenes de #529 ya lo resolvía 26.185.
 **401:** helper `meli_is_auth_error()`; `get_new_instance` entra al refresh con `{"code":"unauthorized"}`.
 **Prueba:** tests/shell_529_descuento_vendedor_iva.py, banco Postgres 16/17/18/19 (11 checks). Control con origin: reproduce 53.625 y 85,21.
 **No cubre:** ventas ya importadas con el descuento doble (no se re-precian: corrección manual o re-importar en borrador).
