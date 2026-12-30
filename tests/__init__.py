@@ -85,3 +85,8 @@ from . import test_26673_etiquetas_sku
 from . import test_26674_cancel_pendientes
 from . import test_26747_items_get_410
 from . import test_token_en_bad_query
+from . import test_26765_facturada_conserva_contacto
+from . import test_fiscal_por_venta
+from . import test_receptor_por_venta
+from . import test_seller_company_country
+from . import test_26771_aviso_desconexion

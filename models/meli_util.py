@@ -14,6 +14,7 @@ try:
     from urllib import urlencode
 except ImportError:
     from urllib.parse import urlencode
+from datetime import timedelta
 import logging
 _logger = logging.getLogger(__name__)
 
@@ -1601,6 +1602,70 @@ class MeliUtil(models.AbstractModel):
         multiget = False if flag in ('0', 'false', 'no', 'off') else None
         return meli_items_get(meli, ids, attributes=attributes, extra=extra, multiget=multiget, log_tag=log_tag)
 
+    def _meli_notify_lang(self, company, email_to):
+        """Idioma del aviso: el del usuario que lo recibe o, si no es usuario, el más usado por los usuarios internos.
+
+        La ficha de la compañía suele quedar en inglés desde la instalación y no dice en qué idioma trabaja.
+        """
+        users = self.env['res.users'].sudo().search([('share', '=', False), ('company_ids', 'in', company.ids)])
+        emails = [e.strip().lower() for e in (email_to or company.email or '').split(',') if e.strip()]
+        langs = [u.lang for u in users if u.lang and (u.email or '').strip().lower() in emails]
+        langs = langs or [u.lang for u in users if u.lang]
+        return max(sorted(set(langs)), key=langs.count) if langs else False
+
+    def _meli_notify_disconnected(self, record, company, disconnected, message, enabled=True, email_to=None):
+        """Registra desde cuándo `record` (compañía o cuenta) está sin sesión de ML y lo avisa por correo UNA vez.
+
+        Destinatario: `email_to` (el de la cuenta), el de la compañía o, si no hay, el correo general de ésta cuando tiene
+        elegida la plantilla. Sin ninguno de los dos sólo queda registrada la fecha.
+
+        get_new_instance corre en cada tarea y en cada llamada: el correo sale recién cuando la cuenta lleva
+        una hora sin conexión (un corte breve no avisa) y no se repite hasta que se recupere. Va por la cola
+        de correo, sin hablar con el servidor de correo dentro de esta transacción. Nunca rompe la llamada.
+        """
+        # en un formulario a medio editar el registro es virtual: se trabaja sobre el guardado
+        record = record._origin.sudo()
+        if not record:
+            return False
+        company = company._origin.sudo()
+        email_to = (email_to or company.meli_disconnect_email or '').strip()
+        template = company.mercadolibre_cron_mail
+        if email_to and not template:
+            template = self.env.ref('meli_oerp.meli_cron_error_mailer', raise_if_not_found=False)
+        since = record.meli_disconnected_since
+        pending = bool(disconnected and enabled)
+        can_send = bool(template and (email_to or company.email))
+        if not pending and not since:
+            return False
+        now = fields.Datetime.now()
+        send = bool(pending and can_send and since and not record.meli_disconnected_notified and since <= now - timedelta(hours=1))
+        if pending and since and not send:
+            return False
+        try:
+            with self.env.cr.savepoint():
+                # si otro proceso tiene la fila, lo resuelve ese
+                self.env.cr.execute('SELECT id FROM "%s" WHERE id = %%s FOR UPDATE NOWAIT' % record._table,
+                                    (record.id,), log_exceptions=False)
+                if send:
+                    record.write({'meli_disconnected_notified': True})
+                    values = {}
+                    if email_to:
+                        # en 19+ el destinatario de la plantilla viaja como contacto: se reemplaza por el elegido
+                        values = {'email_to': email_to, 'recipient_ids': []}
+                        if not company.email:
+                            values['email_from'] = self.env.user.sudo().email_formatted
+                    template.sudo().with_context(
+                        meli_lang=self._meli_notify_lang(company, email_to),
+                        job_exception=str(message or ''), dbname=self.env.cr.dbname,
+                        account_name=record.name).send_mail(company.id, force_send=False, email_values=values)
+                else:
+                    record.write({'meli_disconnected_since': now if pending else False, 'meli_disconnected_notified': False})
+                self.env.flush_all()
+            return send
+        except Exception as e:
+            _logger.warning("MELI: no se pudo registrar o avisar la desconexión de %s: %s", record.id, e)
+            return False
+
     def get_new_instance(self, company=None, refresh_force=False):
 
         # Modo simulación: mientras una venta simulada se importa en este hilo, TODO cliente nuevo es
@@ -1800,24 +1865,12 @@ class MeliUtil(models.AbstractModel):
                 # ni se apaga mercadolibre_cron_refresh. El refresh_token de ML sigue
                 # siendo válido aunque el access_token haya vencido, y conservarlo
                 # permite recuperar la conexión en la próxima corrida del cron.
-                if (company.mercadolibre_cron_refresh and company.mercadolibre_cron_mail):
-                    # we put the job_exception in context to be able to print it inside
-                    # the email template
-                    context = {
-                        'job_exception': message,
-                        'dbname': MeliCr( self ).dbname,
-                    }
-
-                    _logger.info(
-                        "Sending scheduler error email with context=%s", context)
-                    _logger.info("Sending to company:" + str(company.name)+ " mail:" + str(company.email)  )
-                    rese = self.env['mail.template'].browse(
-                                company.mercadolibre_cron_mail.id
-                            ).with_context(context).sudo().send_mail( (company.id), force_send=True)
-                    _logger.info("Result sending:" + str(rese) )
 
         except Exception as e:
             _logger.error(e)
+
+        self._meli_notify_disconnected(company[:1], company[:1], api_rest_client.needlogin_state, message,
+            enabled=company[:1].mercadolibre_cron_refresh and company[:1].mercadolibre_refresh_token)
 
         for comp in company:
             if (last_token!=comp.mercadolibre_access_token):#comp.mercadolibre_state!=api_rest_client.needlogin_state:

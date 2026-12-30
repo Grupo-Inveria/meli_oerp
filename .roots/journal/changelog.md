@@ -1,5 +1,44 @@
 # meli_oerp - Changelog
 
+## 19.0.26.775 — 2026-12-30
+- al pasar a otra versión de Odoo se conserva la dirección de la API elegida: no se vuelve a copiar el proxy anterior
+
+## 19.0.26.774 — 2026-12-30
+- el aviso de desconexión va en el idioma de quien lo recibe; pestaña de la compañía ordenada
+
+## 19.0.26.773 — 2026-12-30
+- la compañía muestra desde cuándo está desconectada y a qué correo avisar
+
+## 19.0.26.772 — 2026-12-30
+- la cuenta muestra desde cuándo está desconectada y a qué correo avisar
+
+## 19.0.26.771 — 2026-12-30
+- aviso por correo cuando MercadoLibre queda desconectado: vuelve a funcionar, con texto claro y una vez por desconexión; mensajes en castellano
+
+## 19.0.26.770 — 2026-12-30
+- pantallas en castellano para todos los países (antes sólo Argentina); los textos que faltaban, traducidos
+
+## 19.0.26.769 — 2026-12-30
+- el receptor de la venta se conserva si ML no trae el documento, en un paquete no depende del orden de importación, y la nota de crédito de otra factura no lo libera. Aviso y filtro de ventas cuyo paquete trae documentos de facturación distintos.
+
+## 19.0.26.768 — 2026-12-29
+- release de flota 26.768 (sin cambios propios).
+
+## 19.0.26.767 — 2026-12-29
+- Una venta sin país en la dirección toma el de la compañía que vende (bases con varias compañías).
+
+## 19.0.26.766 — 2026-12-29
+- cada venta factura con sus propios datos fiscales: en un pack se usan los de sus órdenes y no los de la última compra del comprador. Una venta facturada o bloqueada no se modifica al sincronizar; la factura se libera sólo con notas de crédito por el total.
+
+## 19.0.26.765 — 2026-12-29
+- una venta ya facturada conserva su contacto de facturación al volver a sincronizar. Una factura anulada entera con nota de crédito no cuenta: vale el dato que informe Mercado Libre.
+
+## 19.0.26.764 — 2026-12-29
+- release de flota, sin cambios funcionales en este módulo
+
+## 19.0.26.763 — 2026-12-29
+- release de flota (acompaña, sin cambios funcionales)
+
 ## 19.0.26.762 (29-dic-2026) — permisos en consultas directas
 - Release de flota; sin cambios funcionales en este módulo.
 
