@@ -1,5 +1,20 @@
 # meli_oerp - Changelog
 
+## 19.0.26.780 — 2026-12-31
+- release de flota 26.780 (sin cambios propios)
+
+## 19.0.26.779 — 2026-12-31
+- subir una imagen o un archivo: si falla la red, el registro y el error no incluyen la clave de acceso en ninguna variante
+
+## 19.0.26.778 — 2026-12-31
+- release de flota 26.778 (sin cambios propios)
+
+## 19.0.26.777 — 2026-12-31
+- si falla la red al consultar un pago o subir una imagen, el registro y el error ya no incluyen la clave de acceso
+
+## 19.0.26.776 — 2026-12-31
+- release de flota 26.776 (sin cambios propios)
+
 ## 19.0.26.775 — 2026-12-30
 - al pasar a otra versión de Odoo se conserva la dirección de la API elegida: no se vuelve a copiar el proxy anterior
 
